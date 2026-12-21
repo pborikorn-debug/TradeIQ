@@ -4,7 +4,9 @@ volume normally done by now, and runs the same rules as scan.py.
 
 Signals only count if they still hold at the CLOSE; this shows what is on track.
 
-Usage: python3 research/preview.py snapshot.json
+Usage: python3 research/preview.py snapshot.json [--save]
+  --save (only with "_vol_share": 1.0, i.e. a snapshot taken after the close):
+  also write today's bars into $TIQ_DATA/daily/, so tomorrow's scan has them.
 snapshot.json: {"_date": "YYYY-MM-DD", "_vol_share": 0.21,
                 "full": {SYM: [open, high, low, last, volume]}, "price_only": {SYM: last}}
 """
@@ -21,6 +23,10 @@ src = os.environ.get("TIQ_DATA", "/tmp/claude-0/s/729534763847/scratchpad/data")
 tmp = tempfile.mkdtemp()
 shutil.copytree(src, tmp, dirs_exist_ok=True)
 day, share = snap["_date"], snap["_vol_share"]
+last = pd.read_csv(f"{src}/daily/SPY.csv").date.max()
+gap = (pd.Timestamp(day) - pd.Timestamp(last)).days
+print(f"Stored daily data ends {last}" + (f"  WARNING: {gap} days before {day}; missing days distort the signals"
+                                          if last < day and gap > 4 else ""))
 for sym, v in {**snap["full"], **{k: [p, p, p, p, None] for k, p in snap["price_only"].items()}}.items():
     f = f"{tmp}/daily/{sym}.csv"
     d = pd.read_csv(f)
@@ -28,6 +34,12 @@ for sym, v in {**snap["full"], **{k: [p, p, p, p, None] for k, p in snap["price_
     o, h, l, c, vol = v
     d.loc[len(d)] = [day, o, h, l, c, (vol / share) if vol else float("nan")]
     d.to_csv(f, index=False)
+if "--save" in sys.argv[2:]:
+    if share != 1.0:
+        sys.exit("--save needs a closing snapshot (_vol_share 1.0)")
+    for sym in snap["full"]:
+        shutil.copy(f"{tmp}/daily/{sym}.csv", f"{src}/daily/{sym}.csv")
+    print(f"Saved {day} closing bars for {len(snap['full'])} symbols into {src}/daily/")
 os.environ["TIQ_DATA"] = tmp
 sys.path.insert(0, os.path.dirname(__file__))
 
