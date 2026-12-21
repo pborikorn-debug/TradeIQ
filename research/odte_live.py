@@ -35,6 +35,14 @@ LOCAL = "Etc/GMT-7"          # the user's clock (UTC+7), shown next to New York 
 LAST_ENTRY_BAR, LAST_BAR = 69, 75   # entries until the 15:15-15:20 bar; out at the 15:50 close
 
 
+def session_bars(close="16:00"):
+    """(last entry bar, exit bar) for a session closing at `close`: entries stop 40 minutes
+    before the close and the time exit is 10 minutes before it (69, 75 on a normal day)."""
+    h, m = map(int, close.split(":"))
+    n = (h * 60 + m - 570) // 5           # bars in the session
+    return n - 9, n - 3
+
+
 def bar_close_time(day, i):
     return pd.Timestamp(f"{day} 09:30", tz=NY) + pd.Timedelta(minutes=5 * (i + 1))
 
@@ -88,9 +96,11 @@ class Day:
     next_check: pd.Timestamp = None
 
 
-def evaluate(g, up, day, now=None):
+def evaluate(g, up, day, now=None, close="16:00"):
     """g: the day's 5-minute bars (index 0 = 9:30 bar), completed bars only."""
     out = Day()
+    last_entry, last_bar = session_bars(close)
+    t_exit = f"{bar_close_time(day, last_bar):%-I:%M %p} ET"
     g = g.reset_index(drop=True)
     n = len(g)
     side, kind = (1, "CALL") if up else (-1, "PUT")
@@ -107,7 +117,7 @@ def evaluate(g, up, day, now=None):
     for i in range(3, n):
         c = g.close[i]
         if trade is None:
-            if first is None and i <= LAST_ENTRY_BAR and (c > hi or c < lo):
+            if first is None and i <= last_entry and (c > hi or c < lo):
                 first = (i, c > hi)
                 if first[1] == up:
                     trade = {"setup": "ORB15", "i": i, "spy": c, "strike": round(c), "kind": kind,
@@ -126,8 +136,8 @@ def evaluate(g, up, day, now=None):
             if side * (c - lvl) < 0:
                 trade.update(exit_i=i, exit_spy=c, why=f"5-min close {c:.2f} back through "
                              f"{'midpoint' if trade['setup'] == 'ORB15' else 'VWAP'} {lvl:.2f}")
-            elif i >= LAST_BAR:
-                trade.update(exit_i=i, exit_spy=c, why="3:50 PM ET time exit")
+            elif i >= last_bar:
+                trade.update(exit_i=i, exit_spy=c, why=f"{t_exit} time exit")
     if first and first[1] != up:
         out.lines.append(f"ORB: first break was {'UP' if first[1] else 'DOWN'} at "
                          f"{both(bar_close_time(day, first[0]))} (close {g.close[first[0]]:.2f}), "
@@ -150,18 +160,18 @@ def evaluate(g, up, day, now=None):
         out.lines.append(f"Now SPY {last_c:.2f} ({fav(side * (last_c - trade['spy']))}). "
                          f"Stop: a 5-min close {'below' if up else 'above'} {lvl:.2f} "
                          f"({'range midpoint' if trade['setup'] == 'ORB15' else 'VWAP, moves with price'}). "
-                         f"No profit target; out by 3:50 PM ET at the latest.")
-        if bar_close_time(day, n) >= bar_close_time(day, LAST_BAR):
+                         f"No profit target; out by {t_exit} at the latest.")
+        if bar_close_time(day, n) >= bar_close_time(day, last_bar):
             out.state += ":SELL_NOW"
-            out.lines.append("TIME EXIT: sell now, before 3:50 PM ET.")
-        out.next_check = bar_close_time(day, n) if n <= LAST_BAR else None
+            out.lines.append(f"TIME EXIT: sell now, before {t_exit}.")
+        out.next_check = bar_close_time(day, n) if n <= last_bar else None
         return out
-    orb_live = first is None and n - 1 < LAST_ENTRY_BAR
+    orb_live = first is None and n - 1 < last_entry
     vwap_live = n - 1 < 11
     if not orb_live and not vwap_live:
         out.state = "NO_TRADE_TODAY"
         if first is None:
-            out.lines.append("No ORB break before 3:20 PM ET.")
+            out.lines.append(f"No ORB break before {bar_close_time(day, last_entry):%-I:%M %p} ET.")
         return out
     out.state = "WATCHING"
     if orb_live:
@@ -180,6 +190,7 @@ def main():
     ap.add_argument("--state", required=True)
     ap.add_argument("--daily", action="append", default=[])
     ap.add_argument("--now")
+    ap.add_argument("--close", default="16:00", help="session close in ET, e.g. 13:00 on half days")
     a = ap.parse_args()
     os.makedirs(a.state, exist_ok=True)
     now = pd.Timestamp(a.now, tz=NY) if a.now else pd.Timestamp.now(tz=NY)
@@ -208,15 +219,18 @@ def main():
     print(f"{day} | trend {'UP (calls only)' if t['up'] else 'DOWN (puts only)'}: "
           f"{t['prior_date']} close {t['prior_close']:.2f} vs 20-day EMA {t['ema20']:.2f}")
     expected = int(((now - pd.Timestamp(f'{day} 09:30', tz=NY)).total_seconds() // 300))
-    if len(bars) and len(bars) < min(expected, 78):
-        print(f"WARNING: have {len(bars)} bars, expected {min(expected, 78)}: refetch with a larger count")
+    n_session = session_bars(a.close)[1] + 3
+    if len(bars) and len(bars) < min(expected, n_session):
+        print(f"WARNING: have {len(bars)} bars, expected {min(expected, n_session)}: refetch with a larger count")
     if not len(bars) and now >= pd.Timestamp(f"{day} 09:35", tz=NY):
         print("WARNING: no bars for today yet")
     if len(bars):
         want = [pd.Timestamp(f"{day} 09:30", tz=NY) + pd.Timedelta(minutes=5 * i) for i in range(len(bars))]
         if list(bars.time) != want:
             print("WARNING: bars are not contiguous from 9:30: refetch with a larger count")
-    res = evaluate(bars, t["up"], day, now)
+    res = evaluate(bars, t["up"], day, now, a.close)
+    if now >= pd.Timestamp(f"{day} {a.close}", tz=NY):
+        res.next_check = None            # market closed: stop checking
     for ln in res.lines:
         print(ln)
     spath = f"{a.state}/last_state_{day}.txt"
