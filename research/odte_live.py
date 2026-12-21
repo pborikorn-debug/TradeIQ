@@ -48,11 +48,11 @@ def both(ts):
     return f"{ts:%-I:%M %p} ET ({loc:%-I:%M %p} your time)"
 
 
-def parse_webull(text):
+def parse_webull(text, symbol="SPY"):
     d = json.loads(text)
     rows = []
     for r in d.get("result", []):
-        if r.get("symbol") != "SPY":
+        if r.get("symbol") != symbol:
             continue
         rows += r.get("result", [])
     df = pd.DataFrame(rows)
